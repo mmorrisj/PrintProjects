@@ -1,57 +1,92 @@
 """
 Fairy Treehouse - Roof Canopy Generator
-Run this script inside Blender (Scripting workspace > Open > Run Script)
+Run this script inside Blender 5.0 (Scripting workspace > Open > Run Script)
 
 Generates a mushroom-cap / leaf canopy roof with:
-- Organic dome shape
-- Leaf vein surface detail
+- Organic dome shape (bottom half removed)
+- Waviness texture for organic edge
 - Alignment holes on bottom ring
 - Print-friendly geometry (no extreme overhangs)
+
+Uses bpy.data / bmesh API instead of bpy.ops where possible to avoid context errors.
 """
 
 import bpy
+import bmesh
 import math
 
 
 def clear_scene():
-    """Remove default objects."""
-    bpy.ops.object.select_all(action='SELECT')
-    bpy.ops.object.delete(use_global=False)
+    """Remove all objects using data-level API (no context needed)."""
+    for obj in list(bpy.data.objects):
+        bpy.data.objects.remove(obj, do_unlink=True)
+    for mesh in list(bpy.data.meshes):
+        if mesh.users == 0:
+            bpy.data.meshes.remove(mesh)
+    for tex in list(bpy.data.textures):
+        if tex.users == 0:
+            bpy.data.textures.remove(tex)
+
+
+def create_half_sphere_mesh(name, segments, rings, radius):
+    """Create upper half of a UV sphere using bmesh."""
+    mesh = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    bmesh.ops.create_uvsphere(
+        bm,
+        u_segments=segments,
+        v_segments=rings,
+        radius=radius,
+    )
+
+    # Delete bottom half vertices (z < small tolerance)
+    verts_to_delete = [v for v in bm.verts if v.co.z < -0.005]
+    bmesh.ops.delete(bm, geom=verts_to_delete, context='VERTS')
+
+    # Flatten into mushroom cap shape: scale Z by 0.6
+    for v in bm.verts:
+        v.co.z *= 0.6
+
+    bm.to_mesh(mesh)
+    bm.free()
+    return mesh
+
+
+def create_cylinder_mesh(name, vertices, radius, depth):
+    """Create a cylinder mesh using bmesh."""
+    mesh = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    bmesh.ops.create_cone(
+        bm,
+        segments=vertices,
+        radius1=radius,
+        radius2=radius,
+        depth=depth,
+        cap_ends=True,
+        cap_tris=False,
+    )
+    bm.to_mesh(mesh)
+    bm.free()
+    return mesh
+
+
+def link_object(mesh, name, location=(0, 0, 0)):
+    """Create an object from a mesh and link it to the scene."""
+    obj = bpy.data.objects.new(name, mesh)
+    obj.location = location
+    bpy.context.collection.objects.link(obj)
+    return obj
 
 
 def create_roof_canopy():
-    # --- Base dome from UV sphere ---
-    bpy.ops.mesh.primitive_uv_sphere_add(
+    # --- Base dome (upper half sphere, flattened) ---
+    canopy_mesh = create_half_sphere_mesh(
+        "RoofCanopyMesh",
         segments=48,
-        ring_count=24,
-        radius=0.1,  # 100mm radius = 200mm diameter
-        location=(0, 0, 0)
+        rings=24,
+        radius=0.1,
     )
-    canopy = bpy.context.active_object
-    canopy.name = "RoofCanopy"
-
-    # Delete bottom half
-    bpy.ops.object.mode_set(mode='EDIT')
-    bpy.ops.mesh.select_all(action='DESELECT')
-
-    # Switch to vertex select mode
-    bpy.context.tool_settings.mesh_select_mode = (True, False, False)
-
-    # Select bottom half (z < 0) using bmesh
-    import bmesh
-    bm = bmesh.from_edit_mesh(canopy.data)
-    for v in bm.verts:
-        if v.co.z < -0.005:  # Small tolerance
-            v.select = True
-    bmesh.update_edit_mesh(canopy.data)
-
-    bpy.ops.mesh.delete(type='VERT')
-    bpy.ops.object.mode_set(mode='OBJECT')
-
-    # --- Flatten and shape into mushroom cap ---
-    # Scale Z to flatten, scale XY to widen
-    canopy.scale = (1.0, 1.0, 0.6)
-    bpy.ops.object.transform_apply(scale=True)
+    canopy = link_object(canopy_mesh, "RoofCanopy", location=(0, 0, 0))
 
     # --- Subdivision for smooth organic shape ---
     subsurf = canopy.modifiers.new(name="Subdivision", type='SUBSURF')
@@ -79,14 +114,13 @@ def create_roof_canopy():
     ]
 
     for i, (x, y) in enumerate(hole_positions):
-        bpy.ops.mesh.primitive_cylinder_add(
+        hole_mesh = create_cylinder_mesh(
+            f"HoleMesh_{i+1}",
             vertices=16,
-            radius=0.0026,  # 2.6mm radius = 5.2mm diameter (tolerance)
-            depth=0.0085,   # 8.5mm deep
-            location=(x, y, 0.004)
+            radius=0.0026,  # 5.2mm diameter (tolerance for 5mm pegs)
+            depth=0.0085,
         )
-        hole = bpy.context.active_object
-        hole.name = f"AlignHole_{i+1}"
+        hole = link_object(hole_mesh, f"AlignHole_{i+1}", location=(x, y, 0.004))
         hole.hide_set(True)
 
         # Boolean subtract from canopy
@@ -95,13 +129,17 @@ def create_roof_canopy():
         bool_mod.operation = 'DIFFERENCE'
         bool_mod.object = hole
 
-    bpy.ops.object.select_all(action='DESELECT')
+    # Select canopy as active
+    for obj in bpy.data.objects:
+        obj.select_set(False)
     canopy.select_set(True)
     bpy.context.view_layer.objects.active = canopy
 
+    print("=" * 50)
     print("Roof Canopy generated successfully!")
+    print("=" * 50)
     print("Next steps:")
-    print("  1. Apply all modifiers in order")
+    print("  1. Apply all modifiers in order (Subdivision > Displace > Solidify > Booleans)")
     print("  2. Use Sculpt Mode to add leaf veins (Crease brush)")
     print("  3. Add scalloped edge detail if desired")
     print("  4. For printing: flip upside down (dome opening faces up)")
